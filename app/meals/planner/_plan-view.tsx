@@ -327,7 +327,7 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
     return SLOTS.map((s) => day[s]).filter((m): m is PlannedMeal => Boolean(m && m.source === "freezer"))
   }, [plan, tomorrowStr])
 
-  // ── Render ──────────────────────────────────────────────────────────────────────────
+  // ── Render ───────────────────────────────────────────────────────────────────────
 
   if (loading) {
     return (
@@ -372,7 +372,7 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
 
   return (
     <div className="flex flex-col gap-4">
-      {/* ── Status bar ───────────────────────────────────────────────────────────────────── */}
+      {/* ── Status bar ─────────────────────────────────────────────────────────── */}
       <div className="rounded-[24px] bg-card border border-border p-4 lg:p-5 flex flex-col lg:flex-row lg:items-center gap-4">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
@@ -519,7 +519,7 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
         </div>
       )}
 
-      {/* ── Days ───────────────────────────────────────────────────────────────────────── */}
+      {/* ── Days ───────────────────────────────────────────────────────────────────── */}
       {/* Wide screens: rows by meal type so every day lines up */}
       <div className="hidden xl:block">
         <PlanGrid
@@ -1038,7 +1038,7 @@ export function ProteinChip({ protein, count, small = false, onPrimary = false }
       small ? (onPrimary ? "bg-white/15" : "bg-black/5 dark:bg-white/10") : "bg-secondary text-secondary-foreground",
       !small && meatFree && "bg-green-100 text-green-900 dark:bg-green-900/40 dark:text-green-100",
     )}>
-      <span className="size-2 rounded-full" />
+      <span className={cn("size-2 rounded-full", PROTEIN_DOT[protein])} />
       {PROTEIN_LABELS[protein]}
       {count !== undefined && <span className="tabular-nums opacity-70">×{count}</span>}
     </span>
