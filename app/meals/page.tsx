@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react"
 import Link from "next/link"
+import { toast } from "sonner"
 import { ChevronLeft, ChevronRight, Copy, Plus, Sparkles } from "lucide-react"
 import { MemberAvatar } from "@/components/member-avatar"
 import { Button, buttonVariants } from "@/components/ui/button"
@@ -26,7 +27,7 @@ import { MealView } from "./_meal-view"
 // ── Stable realtime config ─────────────────────────────────────────────────────
 const MEALS_TABLES = [{ table: "meals" }, { table: "member_weekly_plants" }] as const
 
-// ── Page ───────────────────────────────────────────────────────────────────────
+// ── Page ──────────────────────────────────────────────────────────────────────
 
 export default function MealsPage() {
   const today = new Date(); today.setHours(0, 0, 0, 0)
@@ -83,7 +84,7 @@ export default function MealsPage() {
       })
   }, [supabase])
 
-  // ── Data ───────────────────────────────────────────────────────────────────
+  // ── Data ─────────────────────────────────────────────────────────────────────
 
   const fetchMeals = useCallback(async () => {
     const end   = addDays(weekStart, 6)
@@ -136,7 +137,7 @@ export default function MealsPage() {
 
   useRealtimeChannel(supabase, `meals-week-${toDateStr(weekStart)}`, MEALS_TABLES, fetchMeals)
 
-  // ── Helpers ────────────────────────────────────────────────────────────────
+  // ── Helpers ──────────────────────────────────────────────────────────────────
 
   function getDinner(date: string): Meal | null {
     return meals.find((m) => m.date === date && m.meal_type === "dinner") ?? null
@@ -187,6 +188,39 @@ export default function MealsPage() {
     setViewOpen(true)
   }
 
+  // ── Moving a meal to another day ───────────────────────────────────────────
+
+  const [moving, setMoving] = useState(false)
+  async function moveMeal(type: MealType, from: string, to: string) {
+    if (from === to || moving) return
+    const prev = meals
+    // Show the swap straight away
+    setMeals((ms) => ms.map((m) => m.meal_type !== type ? m
+      : m.date === from ? { ...m, date: to }
+      : m.date === to ? { ...m, date: from }
+      : m))
+    setMoving(true)
+    const label = SLOT_STYLES[type].label
+    const id = toast.loading(type === "dinner" ? "Moving dinner and updating anything made from it…" : `Moving ${label.toLowerCase()}…`)
+    try {
+      const res  = await fetch("/api/meal-plan/move", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ weekStart: toDateStr(weekStart), slot: type, from, to, origin: "calendar" }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error ?? "Something went wrong")
+      const done = `${label} moved to ${DAY_FULL[days.findIndex((d) => toDateStr(d) === to)]}`
+      toast.success(data.changed?.length ? `${done}. Also updated: ${data.changed.join(", ")}` : done, { id })
+    } catch (err) {
+      setMeals(prev)
+      toast.error(err instanceof Error ? err.message : "Couldn't move that meal", { id })
+    } finally {
+      setMoving(false)
+      fetchMeals()
+    }
+  }
+
   function closeEditor() {
     setEditorOpen(false)
     setTimeout(() => setEditingMeal(null), 300)
@@ -235,7 +269,7 @@ export default function MealsPage() {
     }] : []),
   ]
 
-  // ── Copy Last Week ─────────────────────────────────────────────────────────
+  // ── Copy Last Week ──────────────────────────────────────────────────────────
 
   async function handleCopyLastWeek() {
     setCopying(true)
@@ -285,7 +319,7 @@ export default function MealsPage() {
   function goThisWeek() { setWeekStart(startOfWeek(today)) }
   const isThisWeek = toDateStr(weekStart) === toDateStr(startOfWeek(today))
 
-  // ── Summary ────────────────────────────────────────────────────────────────
+  // ── Summary ─────────────────────────────────────────────────────────────────
 
   const dinnersPlanned = days.filter((d) => getDinner(toDateStr(d)) !== null).length
 
@@ -297,12 +331,12 @@ export default function MealsPage() {
     return `${weekStart.toLocaleDateString("en-GB", opts)} to ${weekEnd.toLocaleDateString("en-GB", opts)}`
   })()
 
-  // ── Render ─────────────────────────────────────────────────────────────────
+  // ── Render ──────────────────────────────────────────────────────────────────
 
   return (
     <div className="flex flex-col lg:h-full p-4 lg:px-8 lg:py-7 gap-4 lg:gap-5">
 
-      {/* ── Header ─────────────────────────────────────────────────────── */}
+      {/* ── Header ───────────────────────────────────────────────────── */}
       <div className="flex items-center gap-2 lg:gap-3 shrink-0 flex-wrap">
         <div className="mr-1 lg:mr-2">
           <h1 className="font-display text-[26px] lg:text-[34px] font-semibold tracking-tight leading-tight">Meals</h1>
@@ -347,6 +381,8 @@ export default function MealsPage() {
               rows={rows}
               dayPlantMap={dayPlantMap}
               onSlotClick={openSlot}
+              onMove={moveMeal}
+              moving={moving}
             />
           )}
         </div>
@@ -414,9 +450,11 @@ export default function MealsPage() {
         mealType={editType}
         memberName={editForMemberName}
         onEdit={() => { setViewOpen(false); setEditorOpen(true) }}
+        moveDates={editingMeal?.title === SCHOOL_LUNCH_TITLE ? [] : weekDates.filter((d) => d !== editDate)}
+        onMove={(to) => { setViewOpen(false); moveMeal(editType, editDate, to) }}
       />
 
-      {/* ── Editor ─────────────────────────────────────────────────────────── */}
+      {/* ── Editor ────────────────────────────────────────────────────────── */}
       <MealEditor
         open={editorOpen}
         onClose={closeEditor}
@@ -430,7 +468,7 @@ export default function MealsPage() {
         allChildren={childMembers}
       />
 
-      {/* ── Copy Last Week confirmation ──────────────────────────────────── */}
+      {/* ── Copy Last Week confirmation ─────────────────────────────────── */}
       <Dialog open={copyDialogOpen} onOpenChange={(o) => !o && setCopyDialogOpen(false)}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
@@ -454,7 +492,7 @@ export default function MealsPage() {
   )
 }
 
-// ── Summary pill ───────────────────────────────────────────────────────────────
+// ── Summary pill ────────────────────────────────────────────────────────────────
 
 function SummaryPill({ count, total, label, loading }: {
   count: number; total: number; label: string; loading: boolean
@@ -494,16 +532,32 @@ function openRow(row: MealRow, date: string, di: number, onSlotClick: OpenEditor
   onSlotClick(date, di, row.kind, row.getMeal(date), row.member?.id ?? null, row.member?.name ?? null)
 }
 
-// ── Desktop week grid ──────────────────────────────────────────────────────────
+// ── Desktop week grid ────────────────────────────────────────────────────────────
 
-function WeekGrid({ days, today, rows, dayPlantMap, onSlotClick }: {
+type DragState = { kind: SlotKind; date: string } | null
+
+interface DragCtl {
+  drag: DragState
+  over: string | null
+  setDrag: (d: DragState) => void
+  setOver: (k: string | null | ((o: string | null) => string | null)) => void
+  onMove: (type: MealType, from: string, to: string) => void
+  moving: boolean
+}
+
+function WeekGrid({ days, today, rows, dayPlantMap, onSlotClick, onMove, moving }: {
   days: Date[]
   today: Date
   rows: MealRow[]
   dayPlantMap: Map<string, { count: number; plants: { name: string; emoji: string | null }[] }>
   onSlotClick: OpenEditor
+  onMove: (type: MealType, from: string, to: string) => void
+  moving: boolean
 }) {
   const todayStr = toDateStr(today)
+  const [drag, setDrag] = useState<DragState>(null)
+  const [over, setOver] = useState<string | null>(null)
+  const dnd: DragCtl = { drag, over, setDrag, setOver, onMove, moving }
   return (
     <div className="grid gap-x-2 gap-y-2 pb-2" style={{ gridTemplateColumns: GRID_COLS }}>
       {/* Header row */}
@@ -532,14 +586,14 @@ function WeekGrid({ days, today, rows, dayPlantMap, onSlotClick }: {
 
       {/* Meal rows */}
       {rows.map((row) => (
-        <Row key={row.key} row={row} days={days} todayStr={todayStr} onSlotClick={onSlotClick} />
+        <Row key={row.key} row={row} days={days} todayStr={todayStr} onSlotClick={onSlotClick} dnd={dnd} />
       ))}
     </div>
   )
 }
 
-function Row({ row, days, todayStr, onSlotClick }: {
-  row: MealRow; days: Date[]; todayStr: string; onSlotClick: OpenEditor
+function Row({ row, days, todayStr, onSlotClick, dnd }: {
+  row: MealRow; days: Date[]; todayStr: string; onSlotClick: OpenEditor; dnd: DragCtl
 }) {
   const style = SLOT_STYLES[row.kind]
   const Icon  = style.icon
@@ -564,11 +618,48 @@ function Row({ row, days, todayStr, onSlotClick }: {
         </div>
       </div>
       {days.map((day, di) => {
-        const ds = toDateStr(day)
+        const ds   = toDateStr(day)
+        const meal = row.getMeal(ds)
+        const key  = `${row.key}|${ds}`
+        const isSchool = meal?.title === SCHOOL_LUNCH_TITLE
+        const { drag, over } = dnd
+        const canDrop = Boolean(drag && drag.kind === row.kind && drag.date !== ds && row.enabled(ds, di) && !isSchool)
         return (
-          <div key={ds} className={cn("min-w-0 flex", ds === todayStr && row.enabled(ds, di) && "rounded-2xl ring-2 ring-primary/25")}>
+          <div
+            key={ds}
+            className={cn(
+              "min-w-0 flex rounded-2xl transition-shadow",
+              ds === todayStr && row.enabled(ds, di) && "ring-2 ring-primary/25",
+              canDrop && "ring-1 ring-primary/30",
+              canDrop && over === key && "ring-2 ring-primary ring-offset-2 ring-offset-background",
+              drag?.kind === row.kind && drag.date === ds && "opacity-50",
+            )}
+            onDragOver={(e) => {
+              if (!canDrop) return
+              e.preventDefault()
+              e.dataTransfer.dropEffect = "move"
+              if (over !== key) dnd.setOver(key)
+            }}
+            onDragLeave={() => dnd.setOver((o) => (o === key ? null : o))}
+            onDrop={(e) => {
+              e.preventDefault()
+              if (canDrop && drag) dnd.onMove(row.kind, drag.date, ds)
+              dnd.setDrag(null); dnd.setOver(null)
+            }}
+          >
             {row.enabled(ds, di) ? (
-              <SlotCard kind={row.kind} meal={row.getMeal(ds)} onClick={() => openRow(row, ds, di, onSlotClick)} />
+              <SlotCard
+                kind={row.kind}
+                meal={meal}
+                onClick={() => openRow(row, ds, di, onSlotClick)}
+                draggable={Boolean(meal) && !isSchool && !dnd.moving}
+                onDragStart={(e) => {
+                  e.dataTransfer.setData("text/plain", `${row.kind}|${ds}`)
+                  e.dataTransfer.effectAllowed = "move"
+                  dnd.setDrag({ kind: row.kind, date: ds })
+                }}
+                onDragEnd={() => { dnd.setDrag(null); dnd.setOver(null) }}
+              />
             ) : (
               <div className="flex-1 rounded-2xl bg-secondary/40 min-h-[84px]" aria-hidden="true" />
             )}
@@ -579,7 +670,7 @@ function Row({ row, days, todayStr, onSlotClick }: {
   )
 }
 
-// ── Mobile day list ────────────────────────────────────────────────────────────
+// ── Mobile day list ──────────────────────────────────────────────────────────────
 
 function DayList({ day, dayIdx, isToday, rows, dayPlants, onSlotClick }: {
   day: Date
@@ -619,13 +710,16 @@ function DayList({ day, dayIdx, isToday, rows, dayPlants, onSlotClick }: {
 
 // ── Slot card (shared) ─────────────────────────────────────────────────────────
 
-function SlotCard({ kind, meal, member = null, showLabel = false, mobile = false, onClick }: {
+function SlotCard({ kind, meal, member = null, showLabel = false, mobile = false, onClick, draggable = false, onDragStart, onDragEnd }: {
   kind: SlotKind
   meal: Meal | null
   member?: FamilyMember | null
   showLabel?: boolean
   mobile?: boolean
   onClick: () => void
+  draggable?: boolean
+  onDragStart?: (e: React.DragEvent) => void
+  onDragEnd?: () => void
 }) {
   const style    = SLOT_STYLES[kind]
   const Icon     = style.icon
@@ -635,6 +729,10 @@ function SlotCard({ kind, meal, member = null, showLabel = false, mobile = false
     <button
       type="button"
       onClick={onClick}
+      draggable={draggable}
+      onDragStart={draggable ? onDragStart : undefined}
+      onDragEnd={draggable ? onDragEnd : undefined}
+      title={draggable ? "Open, or drag to another day" : undefined}
       className={cn(
         "group flex-1 flex flex-col items-start gap-1 w-full text-left rounded-2xl border transition-colors min-w-0",
         mobile ? "px-4 py-3 min-h-[76px]" : "px-3 py-2.5 min-h-[84px]",
