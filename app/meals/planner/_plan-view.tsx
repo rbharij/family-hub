@@ -44,6 +44,7 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
   const [settings, setSettings]   = useState<PlannerSettings | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [showRules, setShowRules] = useState(false)
+  const [moving, setMoving]       = useState(false)
 
   const fetchData = useCallback(async () => {
     const [planRes, frzRes, setRes] = await Promise.all([
@@ -139,6 +140,34 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
       toast.error(err instanceof Error ? err.message : "Couldn't get more options")
     } finally {
       setBusySlot(null)
+    }
+  }
+
+  /** Moves a meal to another day, swapping with whatever is there */
+  async function moveMeal(slot: SlotKey, from: string, to: string) {
+    if (!row || !plan || from === to || moving) return
+    const prev = row
+    setRow({ ...row, plan: swapSlotLocal(plan, slot, from, to) }) // show it straight away
+    setMoving(true)
+    const id = toast.loading(slot === "dinner"
+      ? "Moving dinner and updating anything made from it…"
+      : `Moving ${SLOT_LABELS[slot].toLowerCase()}…`)
+    try {
+      const res  = await fetch("/api/meal-plan/move", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ weekStart, slot, from, to, origin: "planner" }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error ?? "Something went wrong")
+      if (data.plan) setRow(data.plan)
+      const label = `${SLOT_LABELS[slot]} moved to ${DAY_FULL[weekdayIndex(to)]}`
+      toast.success(data.changed?.length ? `${label}. Also updated: ${data.changed.join(", ")}` : label, { id })
+    } catch (err) {
+      setRow(prev)
+      toast.error(err instanceof Error ? err.message : "Couldn't move that meal", { id })
+    } finally {
+      setMoving(false)
     }
   }
 
@@ -388,7 +417,7 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
           </div>
           {plan.summary && <p className="mt-2 text-[15px] leading-snug">{plan.summary}</p>}
           <p className="mt-1 text-[13px] text-muted-foreground">
-            Click any meal to see the recipe and other options. Lock the ones you want to keep, then confirm to fill the Meals page and use freezer portions. Nothing goes on the shopping list unless you add it.
+            Click any meal to see the recipe and other options. Drag a meal onto another day to move or swap it. Lock the ones you want to keep, then confirm to fill the Meals page and use freezer portions. Nothing goes on the shopping list unless you add it.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -530,6 +559,8 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
           onUpdate={updateMeal}
           onOpen={(date, slot) => setOpenMeal({ date, slot })}
           onSkip={setSkip}
+          onMove={moveMeal}
+          moving={moving}
         />
       </div>
 
@@ -572,6 +603,7 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
             onFreeze={() => meal && freezeExtra(openMeal.date, meal)}
             onClear={() => setSkip(openMeal.date, openMeal.slot, true)}
             onUseRecipe={(id) => pickSavedRecipe(openMeal.date, openMeal.slot, id)}
+            onMove={(to) => { const { slot, date } = openMeal; setOpenMeal(null); moveMeal(slot, date, to) }}
           />
         )
       })()}
@@ -581,7 +613,7 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
 
 // ── Wide-screen grid ─────────────────────────────────────────────────────────
 
-function PlanGrid({ plan, todayStr, freezer, busySlot, onUpdate, onOpen, onSkip }: {
+function PlanGrid({ plan, todayStr, freezer, busySlot, onUpdate, onOpen, onSkip, onMove, moving }: {
   plan: WeekPlan
   todayStr: string
   freezer: FreezerItem[]
@@ -589,8 +621,23 @@ function PlanGrid({ plan, todayStr, freezer, busySlot, onUpdate, onOpen, onSkip 
   onUpdate: (date: string, slot: SlotKey, patch: Partial<PlannedMeal>) => void
   onOpen: (date: string, slot: SlotKey) => void
   onSkip: (date: string, slot: SlotKey, skip: boolean) => void
+  onMove: (slot: SlotKey, from: string, to: string) => void
+  moving: boolean
 }) {
   const rows = SLOTS.filter((slot) => plan.days.some((d) => d[slot] || isSkipped(d, slot)))
+  const [drag, setDrag] = useState<{ slot: SlotKey; date: string } | null>(null)
+  const [over, setOver] = useState<string | null>(null)
+
+  const dragProps = (slot: SlotKey, date: string): DragProps => ({
+    draggable: !moving,
+    onDragStart: (e) => {
+      e.dataTransfer.setData("text/plain", `${slot}|${date}`)
+      e.dataTransfer.effectAllowed = "move"
+      setDrag({ slot, date })
+    },
+    onDragEnd: () => { setDrag(null); setOver(null) },
+  })
+  const isSchoolDay = (day: PlanDay) => day.lunchbox?.kind === "school"
   return (
     <div className="grid gap-2" style={{ gridTemplateColumns: "120px repeat(7, minmax(0, 1fr))" }}>
       <div />
@@ -630,16 +677,41 @@ function PlanGrid({ plan, todayStr, freezer, busySlot, onUpdate, onOpen, onSkip 
             </div>
             {plan.days.map((day) => {
               const meal = day[slot]
+              const key  = `${slot}|${day.date}`
+              const canDrop = Boolean(drag && drag.slot === slot && drag.date !== day.date && !(slot === "lunchbox" && isSchoolDay(day)))
+              const canDrag = !(slot === "lunchbox" && isSchoolDay(day))
               return (
-                <div key={day.date} className="flex min-w-0">
+                <div
+                  key={day.date}
+                  className={cn(
+                    "flex min-w-0 rounded-2xl transition-shadow",
+                    canDrop && "ring-1 ring-primary/30",
+                    canDrop && over === key && "ring-2 ring-primary ring-offset-2 ring-offset-background",
+                    drag?.slot === slot && drag.date === day.date && "opacity-50",
+                  )}
+                  onDragOver={(e) => {
+                    if (!canDrop) return
+                    e.preventDefault()
+                    e.dataTransfer.dropEffect = "move"
+                    if (over !== key) setOver(key)
+                  }}
+                  onDragLeave={() => setOver((o) => (o === key ? null : o))}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    if (canDrop && drag) onMove(slot, drag.date, day.date)
+                    setDrag(null); setOver(null)
+                  }}
+                >
                   {isSkipped(day, slot) ? (
                     <SkippedCell
                       slot={slot}
                       busy={busySlot === `${day.date}|${slot}`}
                       onRestore={() => onSkip(day.date, slot, false)}
+                      dragProps={dragProps(slot, day.date)}
                     />
                   ) : meal ? (
                     <PlanCell
+                      dragProps={canDrag ? dragProps(slot, day.date) : undefined}
                       date={day.date}
                       slot={slot}
                       meal={meal}
@@ -663,7 +735,10 @@ function PlanGrid({ plan, todayStr, freezer, busySlot, onUpdate, onOpen, onSkip 
   )
 }
 
-function PlanCell({ date, slot, meal, lunchKind, inFreezer, busy, onUpdate, onOpen, onSkip }: {
+type DragProps = Pick<React.HTMLAttributes<HTMLDivElement>, "onDragStart" | "onDragEnd"> & { draggable: boolean }
+
+function PlanCell({ date, slot, meal, lunchKind, inFreezer, busy, onUpdate, onOpen, onSkip, dragProps }: {
+  dragProps?: DragProps
   date: string
   slot: SlotKey
   meal: PlannedMeal
@@ -691,13 +766,14 @@ function PlanCell({ date, slot, meal, lunchKind, inFreezer, busy, onUpdate, onOp
 
   return (
     <div
+      {...dragProps}
       role="button"
       tabIndex={0}
       onClick={onOpen}
       onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen() } }}
-      title="See recipe and options"
+      title={dragProps ? "See recipe and options, or drag to another day" : "See recipe and options"}
       className={cn(
-        "group relative flex-1 min-w-0 rounded-2xl border px-3 py-2.5 min-h-[92px] flex flex-col gap-1.5 cursor-pointer transition-colors",
+        "group relative flex-1 min-w-0 rounded-2xl border px-3 py-2.5 min-h-[92px] flex flex-col gap-1.5 cursor-pointer transition-colors active:cursor-grabbing",
         style.filled, busy && "opacity-60",
       )}
     >
@@ -734,12 +810,12 @@ function PlanCell({ date, slot, meal, lunchKind, inFreezer, busy, onUpdate, onOp
   )
 }
 
-function SkippedCell({ slot, busy, onRestore, mobile = false }: {
-  slot: SlotKey; busy: boolean; onRestore: () => void; mobile?: boolean
+function SkippedCell({ slot, busy, onRestore, mobile = false, dragProps }: {
+  slot: SlotKey; busy: boolean; onRestore: () => void; mobile?: boolean; dragProps?: DragProps
 }) {
   const Icon = SLOT_STYLES[slot].icon
   return (
-    <div className={cn(
+    <div {...dragProps} title={dragProps ? "Drag to another day" : undefined} className={cn(
       "flex-1 rounded-2xl border-[1.5px] border-dashed border-input bg-transparent px-3 py-2.5 flex flex-col gap-1.5 text-muted-foreground",
       mobile ? "min-h-[64px]" : "min-h-[92px]",
     )}>
@@ -1013,6 +1089,24 @@ function SmallAction({ children, onClick, onPrimary }: { children: React.ReactNo
       {children}
     </button>
   )
+}
+
+/** Swaps one slot between two days, for showing a move before the server confirms it */
+function swapSlotLocal(plan: WeekPlan, slot: SlotKey, from: string, to: string): WeekPlan {
+  const a = plan.days.find((d) => d.date === from)
+  const b = plan.days.find((d) => d.date === to)
+  if (!a || !b) return plan
+  const take = (src: PlanDay, dst: PlanDay): PlanDay => {
+    const meal = src[slot]
+    const skipped = (dst.skipped ?? []).filter((s) => s !== slot)
+    if (isSkipped(src, slot)) skipped.push(slot)
+    return {
+      ...dst,
+      [slot]: slot === "lunchbox" && meal ? { ...meal, kind: dst.lunchbox?.kind ?? src.lunchbox!.kind } : meal,
+      skipped,
+    }
+  }
+  return { ...plan, days: plan.days.map((d) => (d.date === from ? take(b, a) : d.date === to ? take(a, b) : d)) }
 }
 
 function linkedLabel(date: string, meal: PlannedMeal): string | null {
