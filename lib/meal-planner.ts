@@ -144,6 +144,54 @@ export interface PlannerSettings {
   max_same_protein?: number | null
   household_notes: string | null
   auto_draft: boolean
+  /** House rules the planner must follow (column may be missing before the migration) */
+  meal_rules?: MealRule[] | null
+}
+
+/**
+ * A house rule. Free-text rules ("no fried food two nights running") go to the
+ * planner as written. Rules with a keyword and a limit ("rice, max 1") are
+ * also checked against the plan, so a breach shows up as a warning.
+ */
+export interface MealRule {
+  id: string
+  text: string
+  enabled: boolean
+  keyword?: string | null
+  max_per_week?: number | null
+}
+
+export function limitRuleText(keyword: string, max: number): string {
+  const k = keyword.trim()
+  const label = k.charAt(0).toUpperCase() + k.slice(1)
+  if (max === 0) return `No ${k} this week`
+  return `${label} no more than ${max === 1 ? "once" : `${max} times`} a week`
+}
+
+/** Rules that are switched on */
+export function activeRules(rules: MealRule[] | null | undefined): MealRule[] {
+  return (rules ?? []).filter((r) => r.enabled && r.text?.trim())
+}
+
+function keywordRegex(keyword: string): RegExp {
+  const k = keyword.trim().toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return new RegExp(`\\b${k}(s|es)?\\b`, "i")
+}
+
+/** How many meals this week use the keyword in the title or ingredients. Leftovers and twists on an earlier dinner are not counted twice. */
+export function countKeyword(plan: WeekPlan, keyword: string): number {
+  if (!keyword.trim()) return 0
+  const re = keywordRegex(keyword)
+  let n = 0
+  for (const day of plan.days) {
+    for (const slot of ["dinner", "lunch", "lunchbox", "car_dinner"] as SlotKey[]) {
+      const m = day[slot]
+      if (!m || m.source === "leftovers" || m.source === "variation") continue
+      if (slot === "lunchbox" && (day.lunchbox?.kind === "school" || day.lunchbox?.kind === "none")) continue
+      if (re.test(m.title) || (m.ingredients ?? []).some((i) => re.test(i.name))) n++
+    }
+  }
+  return n
 }
 
 export interface FreezerItem {
@@ -277,7 +325,7 @@ const DAY_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 export function weekBalance(
   plan: WeekPlan,
-  opts: { vegTarget?: number | null; maxSame?: number | null; freezerHasItems?: boolean } = {},
+  opts: { vegTarget?: number | null; maxSame?: number | null; freezerHasItems?: boolean; rules?: MealRule[] | null } = {},
 ): WeekBalance {
   const vegTarget = opts.vegTarget ?? DEFAULT_VEG_DINNERS
   const maxSame   = opts.maxSame ?? DEFAULT_MAX_SAME_PROTEIN
@@ -316,6 +364,14 @@ export function weekBalance(
   if (opts.freezerHasItems) {
     const usesFreezer = plan.days.slice(0, 5).some((d) => (["dinner", "car_dinner"] as SlotKey[]).some((s) => d[s]?.source === "freezer"))
     if (!usesFreezer) warnings.push("Nothing from the freezer on a weekday")
+  }
+  for (const r of activeRules(opts.rules)) {
+    if (!r.keyword?.trim() || typeof r.max_per_week !== "number") continue
+    const n = countKeyword(plan, r.keyword)
+    if (n > r.max_per_week) {
+      const label = r.keyword.trim().charAt(0).toUpperCase() + r.keyword.trim().slice(1)
+      warnings.push(`${label} ${n} times (rule: max ${r.max_per_week})`)
+    }
   }
   return { counts, meatFree, vegTarget, maxSame, warnings }
 }

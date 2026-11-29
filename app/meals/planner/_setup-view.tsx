@@ -12,7 +12,8 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { MemberAvatar } from "@/components/member-avatar"
 import { cn } from "@/lib/utils"
 import { createClient } from "@/lib/supabase"
-import { LUNCH_KIND_LABELS, type LunchKind, type PlannerSettings } from "@/lib/meal-planner"
+import { LUNCH_KIND_LABELS, type LunchKind, type PlannerSettings, type MealRule } from "@/lib/meal-planner"
+import { RulesPanel } from "./_rules-panel"
 import { DAY_LABELS, DAY_FULL } from "../_utils"
 
 interface ProfileMember {
@@ -59,6 +60,20 @@ export function SetupView() {
     if (!settings) return
     const cur = settings[field] ?? []
     patch({ [field]: cur.includes(day) ? cur.filter((d) => d !== day) : [...cur, day].sort() } as Partial<PlannerSettings>)
+  }
+
+  /** Rules save straight away, so they work without pressing "Save setup" */
+  async function saveRules(rules: MealRule[]) {
+    if (!settings) return
+    const before = settings.meal_rules
+    patch({ meal_rules: rules })
+    const { error } = await supabase.from("meal_planner_settings").update({ meal_rules: rules }).eq("id", settings.id)
+    if (error) {
+      patch({ meal_rules: before })
+      toast.error(/meal_rules/.test(error.message)
+        ? "Apply the meal_rules migration in Supabase first (20261129000000_meal_rules.sql)"
+        : error.message)
+    }
   }
 
   function updateMember(id: string, p: Partial<ProfileMember>) {
@@ -160,6 +175,11 @@ export function SetupView() {
             </select>
           </Field>
         </div>
+      </Section>
+
+      {/* ── House rules ──────────────────────────────────────────────────── */}
+      <Section title="House rules" hint="Limits and rules the planner always follows, e.g. rice no more than once a week. You can also change these from the week plan.">
+        <RulesPanel rules={settings.meal_rules ?? []} onChange={saveRules} />
       </Section>
 
       {/* ── School lunches ───────────────────────────────────────────────── */}
