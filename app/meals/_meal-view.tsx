@@ -11,6 +11,7 @@ import { addDaysStr, weekdayIndex, type RecipeDetail, type SlotKey, type WeekPla
 import { RecipeBody, AddIngredientsButton } from "./_recipe-body"
 import { SLOT_STYLES } from "./_slot-style"
 import { DAY_FULL, type Meal, type MealType } from "./_utils"
+import { MoveToDay } from "./planner/_recipe-dialog"
 
 function mondayOf(dateStr: string) { return addDaysStr(dateStr, -weekdayIndex(dateStr)) }
 
@@ -18,7 +19,7 @@ function mondayOf(dateStr: string) { return addDaysStr(dateStr, -weekdayIndex(da
  * Read-only view of a meal on the Meals page: how to make it, with a button
  * to edit the meal itself.
  */
-export function MealView({ open, onClose, meal, dayIndex, mealType, memberName, onEdit }: {
+export function MealView({ open, onClose, meal, dayIndex, mealType, memberName, onEdit, moveDates = [], onMove }: {
   open: boolean
   onClose: () => void
   meal: (Meal & { recipe?: RecipeDetail | null }) | null
@@ -26,6 +27,9 @@ export function MealView({ open, onClose, meal, dayIndex, mealType, memberName, 
   mealType: MealType
   memberName: string | null
   onEdit: () => void
+  /** Other days this meal can move to (empty hides the option) */
+  moveDates?: string[]
+  onMove?: (toDate: string) => void
 }) {
   const supabase = useRef(createClient()).current
   const [recipe, setRecipe]   = useState<RecipeDetail | null>(meal?.recipe ?? null)
@@ -111,6 +115,7 @@ export function MealView({ open, onClose, meal, dayIndex, mealType, memberName, 
           <Button className="rounded-xl gap-2" onClick={onEdit}>
             <Pencil className="size-4" /> Edit meal
           </Button>
+          {onMove && moveDates.length > 0 && <MoveToDay dates={moveDates} onMove={onMove} />}
           <AddIngredientsButton ingredients={recipe?.ingredients ?? []} />
           <Button variant="outline" className="rounded-xl gap-2" onClick={saveToRecipes} disabled={!recipe}>
             <BookmarkPlus className="size-4" /> Save to recipes

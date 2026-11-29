@@ -2,13 +2,13 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  Clock, Loader2, RefreshCw, Lock, LockOpen, BookmarkPlus, Snowflake, Sunrise, Shuffle, Check, X, BookOpen, ExternalLink, Search,
+  Clock, Loader2, RefreshCw, Lock, LockOpen, BookmarkPlus, Snowflake, Sunrise, Shuffle, Check, X, BookOpen, ExternalLink, Search, CalendarDays,
 } from "lucide-react"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import {
-  SLOT_LABELS, SOURCE_LABELS, LUNCH_KIND_LABELS, PROTEIN_LABELS, weekdayIndex, sourceDinnerDate,
+  SLOT_LABELS, SOURCE_LABELS, LUNCH_KIND_LABELS, PROTEIN_LABELS, weekdayIndex, sourceDinnerDate, weekDates,
   type PlannedMeal, type RecipeDetail, type SlotKey, type LunchKind,
 } from "@/lib/meal-planner"
 import { DAY_FULL } from "../_utils"
@@ -16,7 +16,7 @@ import { RecipeBody, EFFORT_LABEL, AddIngredientsButton } from "../_recipe-body"
 import { createClient } from "@/lib/supabase"
 
 export function RecipeDialog({
-  open, onClose, weekStart, date, slot, meal, lunchKind, busy, onChoose, onMoreOptions, onToggleLock, onSaveRecipe, onFreeze, onClear, onUseRecipe,
+  open, onClose, weekStart, date, slot, meal, lunchKind, busy, onChoose, onMoreOptions, onToggleLock, onSaveRecipe, onFreeze, onClear, onUseRecipe, onMove,
 }: {
   open: boolean
   onClose: () => void
@@ -33,6 +33,8 @@ export function RecipeDialog({
   onFreeze: () => void
   onClear: () => void
   onUseRecipe: (recipeId: string) => void
+  /** Move this meal to another day in the week (swaps with what is there) */
+  onMove?: (toDate: string) => void
 }) {
   const [pickerOpen, setPickerOpen] = useState(false)
   const [hint, setHint] = useState("")
@@ -197,6 +199,13 @@ export function RecipeDialog({
           <Button variant="outline" className="rounded-xl gap-2" onClick={() => onSaveRecipe(recipe)} disabled={!recipe && !meal.ingredients?.length}>
             <BookmarkPlus className="size-4" /> Save to recipes
           </Button>
+          {onMove && (
+            <MoveToDay
+              dates={weekDates(weekStart).filter((d) => d !== date)}
+              disabled={busy}
+              onMove={onMove}
+            />
+          )}
           <Button variant="outline" className="rounded-xl gap-2 text-destructive" onClick={onClear} disabled={busy}>
             <X className="size-4" /> {slot === "dinner" || slot === "lunch" ? "Clear: eating out" : "Clear: not needed"}
           </Button>
@@ -206,6 +215,25 @@ export function RecipeDialog({
         </div>
       </DialogContent>
     </Dialog>
+  )
+}
+
+/** A day picker for moving a meal; works on touch screens where dragging doesn't */
+export function MoveToDay({ dates, disabled, onMove }: { dates: string[]; disabled?: boolean; onMove: (date: string) => void }) {
+  return (
+    <label className="relative inline-flex items-center">
+      <CalendarDays className="size-4 absolute left-3 pointer-events-none" />
+      <select
+        aria-label="Move to another day"
+        value=""
+        disabled={disabled}
+        onChange={(e) => { if (e.target.value) onMove(e.target.value) }}
+        className="h-10 rounded-xl border border-input bg-background pl-9 pr-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+      >
+        <option value="">Move to…</option>
+        {dates.map((d) => <option key={d} value={d}>{DAY_FULL[weekdayIndex(d)]}</option>)}
+      </select>
+    </label>
   )
 }
 
