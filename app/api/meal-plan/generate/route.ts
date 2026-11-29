@@ -7,7 +7,7 @@ export const dynamic = "force-dynamic"
 
 export async function POST(req: Request) {
   try {
-    const body = await req.json() as { weekStart?: string; keepLocked?: boolean; instructions?: string }
+    const body = await req.json() as { weekStart?: string; keepLocked?: boolean; instructions?: string; avoidPrevious?: boolean }
     if (!body.weekStart || !/^\d{4}-\d{2}-\d{2}$/.test(body.weekStart)) {
       return NextResponse.json({ error: "weekStart (YYYY-MM-DD) is required" }, { status: 400 })
     }
@@ -18,6 +18,7 @@ export async function POST(req: Request) {
       source: "manual",
       keepLocked: body.keepLocked ?? true,
       instructions: body.instructions?.slice(0, 500),
+      avoidPrevious: body.avoidPrevious ?? false,
     })
     return NextResponse.json({ plan })
   } catch (err) {

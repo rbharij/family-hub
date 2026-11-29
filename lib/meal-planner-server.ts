@@ -2,12 +2,12 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js"
 import {
   addDaysStr, weekDates, weekdayIndex, daysBetween,
   SCHOOL_LUNCH_TITLE, FREEZER_OLD_DAYS, DEFAULT_VEG_DINNERS, DEFAULT_MAX_SAME_PROTEIN, PROTEINS,
-  linkDinnerFlags, dependentsOf, EATING_OUT_TITLE,
+  linkDinnerFlags, dependentsOf, EATING_OUT_TITLE, activeRules, limitRuleText,
   type WeekPlan, type PlanDay, type PlannedMeal, type PlannedLunchbox, type PlannerSettings, type RecipeDetail,
   type FreezerItem, type MealPlanRow, type SlotKey, type LunchKind,
 } from "@/lib/meal-planner"
 
-// ── Config ──────────────────────────────────────────────────────────────────────
+// ── Config ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 const FAMILY_TZ = () => process.env.FAMILY_TIMEZONE ?? "Asia/Singapore"
 const MODEL     = () => process.env.ANTHROPIC_MODEL ?? "claude-sonnet-4-5"
@@ -30,7 +30,7 @@ export function mondayOf(dateStr: string): string {
   return addDaysStr(dateStr, -weekdayIndex(dateStr))
 }
 
-// ── Context ─────────────────────────────────────────────────────────────────────
+// ── Context ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 interface Member {
   id: string
@@ -210,7 +210,7 @@ function collectLocked(ctx: PlannerContext, keepLocked: boolean): LockedMap {
   return locked
 }
 
-// ── Prompt ──────────────────────────────────────────────────────────────────────
+// ── Prompt ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 function describeHousehold(ctx: PlannerContext): string {
   const carMember = ctx.members.find((m) => m.id === ctx.settings.car_dinner_member_id)
@@ -296,11 +296,12 @@ Variety and preferences:
 - Set protein on every meal (its main protein; "vegetarian" for meat-free, "mixed" only when there is genuinely no main one).
 - Fixed favourite dinners go on their day as given (source "favourite").
 - Keep LOCKED meals exactly as they are.
+- Follow every house rule listed under "House rules" in the request. They override variety goals. Rules about an ingredient (such as rice) apply to titles and ingredients across all meals, lunches included.
 - Any meal is allowed; the family's saved recipes are listed in case they fit.
 
 Ingredients: for each meal cooked from scratch, list ingredients with realistic quantities for this household (metric). Leave out basic store-cupboard items (salt, pepper, cooking oil, common dried spices) and anything the household notes say is always stocked. No ingredients for freezer, batch or leftover meals.
 
-Choices: for every dinner that is not LOCKED or a fixed favourite, also give 2 alternatives in "alternatives" that suit the same day just as well (title, short note, source, cook_minutes, effort, protein; no ingredients). Make the three clearly different from each other, e.g. a different protein or cuisine, while keeping the week balanced.
+Choices: for every dinner that is not LOCKED or a fixed favourite, also give 3 alternatives in "alternatives" that suit the same day just as well (title, short note, source, cook_minutes, effort, protein; no ingredients). Make all four (the meal and its three alternatives) clearly different from each other, e.g. a different protein or cuisine, while keeping the week balanced and following the house rules.
 
 Keep notes short (under 15 words). Return the plan with the submit_week_plan tool.`
 
@@ -314,6 +315,17 @@ function describeBalance(ctx: PlannerContext): string {
   ].filter(Boolean).join("\n")
 }
 
+function describeRules(ctx: PlannerContext): string {
+  const rules = activeRules(ctx.settings.meal_rules)
+  if (!rules.length) return ""
+  return rules.map((r) => {
+    if (r.keyword?.trim() && typeof r.max_per_week === "number") {
+      return `- ${limitRuleText(r.keyword, r.max_per_week)} (count ${r.keyword.trim()} in any meal title or ingredient, in every slot).`
+    }
+    return `- ${r.text.trim()}`
+  }).join("\n")
+}
+
 function buildUserPrompt(ctx: PlannerContext, locked: LockedMap, extra?: string): string {
   const parts = [
     "## Household", describeHousehold(ctx),
@@ -325,12 +337,14 @@ function buildUserPrompt(ctx: PlannerContext, locked: LockedMap, extra?: string)
     parts.push("## Saved family recipes", ctx.recipes.slice(0, 80).map((r) => r.tags.length ? `${r.title} [${r.tags.join(", ")}]` : r.title).join("; "))
   }
   parts.push("## Balance targets", describeBalance(ctx))
+  const rules = describeRules(ctx)
+  if (rules) parts.push("## House rules (always follow, for the meals and for every alternative)", rules)
   parts.push("## The week", ctx.dates.map((d) => describeDay(ctx, d, locked)).join("\n\n"))
   if (extra) parts.push("## Extra instructions", extra)
   return parts.join("\n\n")
 }
 
-// ── Tool schemas ────────────────────────────────────────────────────────────────
+// ── Tool schemas ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 const INGREDIENTS_SCHEMA = {
   type: "array",
@@ -369,13 +383,14 @@ const ALT_SCHEMA = {
     cook_minutes: { type: "integer" },
     effort:       MEAL_PROPS.effort,
     protein:      MEAL_PROPS.protein,
+    based_on:     MEAL_PROPS.based_on,
   },
   required: ["title", "source", "protein"],
 }
 
 const DINNER_SCHEMA = {
   type: ["object", "null"],
-  properties: { ...MEAL_PROPS, alternatives: { type: "array", items: ALT_SCHEMA, maxItems: 2 } },
+  properties: { ...MEAL_PROPS, alternatives: { type: "array", items: ALT_SCHEMA, maxItems: 3 } },
   required: ["title", "source", "protein", "alternatives"],
 }
 
@@ -451,7 +466,7 @@ const COMPLETE_TOOL = {
   input_schema: { type: "object", properties: MEAL_PROPS, required: ["title", "source"] },
 }
 
-// ── Claude call ──────────────────────────────────────────────────────────────────
+// ── Claude call ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 async function callClaude<T>(
   user: string,
@@ -511,7 +526,7 @@ function cleanMeal(raw: PlannedMeal | null | undefined, ctx: PlannerContext): Pl
     meal.alternatives = raw.alternatives
       .map((a) => cleanAlternative(a, ctx))
       .filter((a): a is PlannedMeal => a !== null && a.title.toLowerCase() !== meal.title.toLowerCase())
-      .slice(0, 5)
+      .slice(0, 8)
   }
   if (meal.source === "freezer") {
     let item = ctx.freezer.find((f) => f.id === raw.freezer_item_id)
@@ -577,11 +592,22 @@ function normaliseDay(raw: Partial<PlanDay> | undefined, date: string, ctx: Plan
 export async function generatePlan(
   supabase: SupabaseClient,
   weekStart: string,
-  opts: { source: "manual" | "auto"; keepLocked: boolean; instructions?: string },
+  opts: { source: "manual" | "auto"; keepLocked: boolean; instructions?: string; avoidPrevious?: boolean },
 ): Promise<MealPlanRow> {
   const ctx    = await loadContext(supabase, weekStart)
   const locked = collectLocked(ctx, opts.keepLocked)
-  const user   = buildUserPrompt(ctx, locked, opts.instructions)
+
+  // A fresh replan should not hand back the same ideas: avoid every unlocked
+  // meal and option the family has already seen for this week.
+  let extra = opts.instructions
+  if (opts.avoidPrevious && ctx.existingPlan) {
+    const seen = seenTitles(ctx.existingPlan.plan, false)
+    if (seen.length) {
+      const avoid = `This is a fresh start. Do not reuse any of these ideas (meals or options already shown): ${seen.join(", ")}. Choose clearly different dishes, cuisines and proteins.`
+      extra = [opts.instructions, avoid].filter(Boolean).join("\n")
+    }
+  }
+  const user   = buildUserPrompt(ctx, locked, extra)
 
   const raw = await callClaude<{ summary?: string; days?: Partial<PlanDay>[]; batch_session?: WeekPlan["batch_session"] }>(
     user, WEEK_TOOL, 12000,
@@ -612,6 +638,21 @@ export async function generatePlan(
     .single()
   if (error) throw new Error(`Could not save the plan: ${error.message}`)
   return data as MealPlanRow
+}
+
+/** Titles of every meal and option in the plan, so new ideas can steer clear of them. */
+function seenTitles(plan: WeekPlan, includeLocked: boolean): string[] {
+  const out = new Set<string>()
+  for (const d of plan.days) {
+    for (const slot of ["dinner", "lunch", "lunchbox", "car_dinner"] as SlotKey[]) {
+      const m = d[slot]
+      if (!m || m.title === SCHOOL_LUNCH_TITLE) continue
+      if (m.locked && !includeLocked) continue
+      out.add(m.title)
+      for (const a of m.alternatives ?? []) out.add(a.title)
+    }
+  }
+  return Array.from(out)
 }
 
 function planSummaryLines(plan: WeekPlan): string {
@@ -794,6 +835,7 @@ export async function optionsFor(
   date: string,
   slot: SlotKey,
   hint?: string,
+  mode: "append" | "replace" = "append",
 ): Promise<MealPlanRow> {
   const ctx = await loadContext(supabase, weekStart)
   if (!ctx.existingPlan) throw new Error("There is no plan for this week yet")
@@ -822,9 +864,94 @@ export async function optionsFor(
     .filter((o): o is PlannedMeal => o !== null)
   if (!options.length) throw new Error("Claude did not return any options")
 
-  const { alternatives: _old, ...rest } = current
-  void _old
-  return savePlanDay(supabase, ctx.existingPlan.id, plan, date, slot, { ...rest, alternatives: options })
+  // "More ideas" keeps what has already been shown and adds to it
+  const { alternatives: old = [], ...rest } = current
+  const kept = mode === "append"
+    ? old.filter((a) => !options.some((o) => o.title.toLowerCase() === a.title.toLowerCase()))
+    : []
+  return savePlanDay(supabase, ctx.existingPlan.id, plan, date, slot, { ...rest, alternatives: [...kept, ...options].slice(-8) })
+}
+
+const REFRESH_TOOL = {
+  name: "submit_new_ideas",
+  description: "Submit new alternative ideas for the unlocked meals in the week.",
+  input_schema: {
+    type: "object",
+    properties: {
+      slots: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            date:         { type: "string" },
+            slot:         { type: "string", enum: ["dinner", "lunch", "lunchbox", "car_dinner"] },
+            alternatives: { type: "array", items: ALT_SCHEMA, minItems: 3, maxItems: 4 },
+          },
+          required: ["date", "slot", "alternatives"],
+        },
+      },
+    },
+    required: ["slots"],
+  },
+}
+
+/**
+ * Replaces the options on every unlocked meal in the week with new ideas,
+ * leaving the chosen meals alone. Options are light (no ingredients) and are
+ * filled in when one is chosen.
+ */
+export async function refreshIdeas(supabase: SupabaseClient, weekStart: string): Promise<MealPlanRow> {
+  const ctx = await loadContext(supabase, weekStart)
+  if (!ctx.existingPlan) throw new Error("There is no plan for this week yet")
+  const plan = ctx.existingPlan.plan
+
+  const targets: { date: string; slot: SlotKey; meal: PlannedMeal }[] = []
+  for (const d of plan.days) {
+    for (const slot of ["dinner", "lunch", "lunchbox", "car_dinner"] as SlotKey[]) {
+      const m = d[slot]
+      if (!m || m.locked || m.title === SCHOOL_LUNCH_TITLE || isSkippedSlot(d, slot)) continue
+      targets.push({ date: d.date, slot, meal: m })
+    }
+  }
+  if (!targets.length) throw new Error("Every meal in this week is locked or cleared")
+
+  const seen = seenTitles(plan, true)
+  const extra = [
+    `The current plan for the week is:\n${planSummaryLines(plan)}`,
+    "The family likes the chosen meals as they are. Give them NEW ideas to choose from instead.",
+    "For each of these slots give 3 different alternatives that suit that day and follow all the house rules and balance targets (count the chosen dinners above):",
+    targets.map((t) => `- ${t.slot.replace("_", " ")} on ${DAY_NAMES[weekdayIndex(t.date)]} ${t.date}, currently "${t.meal.title}"${t.slot === "lunchbox" ? ` (${lunchKindFor(ctx, t.date).toUpperCase()} lunchbox)` : ""}`).join("\n"),
+    `Do not suggest any of these, which have already been shown: ${seen.join(", ")}.`,
+    "Within a slot the alternatives must be clearly different from each other (different protein or cuisine). Spread ideas across the week rather than repeating the same dish in two slots. Lunchbox and car dinner ideas should come from the dinner they follow where it suits (set based_on). No ingredients needed. Return them with the submit_new_ideas tool.",
+  ].join("\n")
+
+  const user = buildUserPrompt(ctx, collectLocked(ctx, false), extra)
+  const raw  = await callClaude<{ slots?: { date: string; slot: SlotKey; alternatives: PlannedMeal[] }[] }>(user, REFRESH_TOOL, 8000)
+
+  const bySlot = new Map((raw.slots ?? []).map((s) => [`${s.date}|${s.slot}`, s.alternatives ?? []]))
+  let changedAny = false
+  const days = plan.days.map((d) => {
+    let next = d
+    for (const slot of ["dinner", "lunch", "lunchbox", "car_dinner"] as SlotKey[]) {
+      const meal = d[slot]
+      const fresh = bySlot.get(`${d.date}|${slot}`)
+      if (!meal || !fresh?.length) continue
+      const alts = fresh
+        .map((a) => cleanAlternative(a, ctx))
+        .filter((a): a is PlannedMeal => a !== null && a.title.toLowerCase() !== meal.title.toLowerCase())
+        .slice(0, 4)
+      if (!alts.length) continue
+      changedAny = true
+      next = { ...next, [slot]: { ...meal, alternatives: alts } }
+    }
+    return next
+  })
+  if (!changedAny) throw new Error("Claude did not return any new ideas")
+  return savePlan(supabase, ctx.existingPlan.id, { ...plan, days })
+}
+
+function isSkippedSlot(day: PlanDay, slot: SlotKey): boolean {
+  return Boolean(day.skipped?.includes(slot))
 }
 
 /**
@@ -881,7 +1008,7 @@ async function applyChosen(
     ...chosen,
     incomplete: false,
     locked: current.locked,
-    alternatives: [{ ...previous, incomplete: false }, ...others].slice(0, 6),
+    alternatives: [{ ...previous, incomplete: false }, ...others].slice(0, 8),
   }
 
   const days = plan.days.map((d) => {
