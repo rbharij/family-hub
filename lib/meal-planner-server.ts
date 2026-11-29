@@ -7,7 +7,7 @@ import {
   type FreezerItem, type MealPlanRow, type SlotKey, type LunchKind,
 } from "@/lib/meal-planner"
 
-// ── Config ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// ── Config ──────────────────────────────────────────────────────────────────
 
 const FAMILY_TZ = () => process.env.FAMILY_TIMEZONE ?? "Asia/Singapore"
 const MODEL     = () => process.env.ANTHROPIC_MODEL ?? "claude-sonnet-4-5"
@@ -30,7 +30,7 @@ export function mondayOf(dateStr: string): string {
   return addDaysStr(dateStr, -weekdayIndex(dateStr))
 }
 
-// ── Context ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// ── Context ────────────────────────────────────────────────────────────────
 
 interface Member {
   id: string
@@ -210,7 +210,7 @@ function collectLocked(ctx: PlannerContext, keepLocked: boolean): LockedMap {
   return locked
 }
 
-// ── Prompt ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// ── Prompt ──────────────────────────────────────────────────────────────────
 
 function describeHousehold(ctx: PlannerContext): string {
   const carMember = ctx.members.find((m) => m.id === ctx.settings.car_dinner_member_id)
@@ -344,7 +344,7 @@ function buildUserPrompt(ctx: PlannerContext, locked: LockedMap, extra?: string)
   return parts.join("\n\n")
 }
 
-// ── Tool schemas ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// ── Tool schemas ───────────────────────────────────────────────────────────────
 
 const INGREDIENTS_SCHEMA = {
   type: "array",
@@ -466,7 +466,7 @@ const COMPLETE_TOOL = {
   input_schema: { type: "object", properties: MEAL_PROPS, required: ["title", "source"] },
 }
 
-// ── Claude call ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// ── Claude call ─────────────────────────────────────────────────────────────────
 
 async function callClaude<T>(
   user: string,
@@ -1061,6 +1061,167 @@ export async function applySavedRecipe(
   return applyChosen(supabase, ctx, plan, date, slot, full, others)
 }
 
+/** The note shown on the Meals page for a planned meal. */
+function mealNotes(m: PlannedMeal): string | null {
+  const bits: string[] = []
+  if (m.source === "cook_morning") bits.push("Cook in the morning")
+  if (m.source === "freezer") bits.push("From the freezer")
+  if (m.source === "batch") bits.push("From batch cook")
+  if (m.extra_for_lunchbox) bits.push("Make extra for lunchboxes")
+  if (m.extra_for_car_dinner) bits.push("Make an extra portion for the car dinner")
+  if (m.source === "leftovers") bits.push("Leftovers")
+  if (m.source === "variation") bits.push("Twist on dinner")
+  if (m.freeze_portions) bits.push(`Cook double, freeze ${m.freeze_portions}`)
+  if (m.notes) bits.push(m.notes)
+  return bits.length ? bits.join(". ") : null
+}
+
+function lunchboxNotes(lb: PlannedLunchbox): string | null {
+  if (lb.kind === "school") return null
+  return [lb.kind === "hot" ? "Hot, food flask" : "Cold", lb.notes].filter(Boolean).join(". ")
+}
+
+// ── Moving a meal to another day ─────────────────────────────────────────────
+
+/** Columns that belong to the slot itself rather than to the meal in it */
+const MEAL_ROW_FIXED = new Set(["id", "date", "meal_type", "for_member_id", "created_at"])
+
+/**
+ * Swaps the Meals page rows for one kind of meal between two days. Where only
+ * one day has a meal it simply moves. Row ids stay on their day, so plant
+ * logs are not disturbed. Lunchboxes move for every child together.
+ */
+async function swapMealRows(supabase: SupabaseClient, slot: SlotKey, a: string, b: string) {
+  const { data, error } = await supabase.from("meals").select("*").eq("meal_type", slot).in("date", [a, b])
+  if (error) throw new Error(`Could not read the meals: ${error.message}`)
+  const rows = (data ?? []) as Record<string, unknown>[]
+  const who  = (r: Record<string, unknown>) => String(r.for_member_id ?? "")
+  const content = (r: Record<string, unknown>) =>
+    Object.fromEntries(Object.entries(r).filter(([k]) => !MEAL_ROW_FIXED.has(k)))
+
+  for (const member of Array.from(new Set(rows.map(who)))) {
+    const ra = rows.find((r) => r.date === a && who(r) === member)
+    const rb = rows.find((r) => r.date === b && who(r) === member)
+    const updates = ra && rb
+      ? [supabase.from("meals").update(content(rb)).eq("id", ra.id as string), supabase.from("meals").update(content(ra)).eq("id", rb.id as string)]
+      : ra ? [supabase.from("meals").update({ date: b }).eq("id", ra.id as string)]
+      : rb ? [supabase.from("meals").update({ date: a }).eq("id", rb.id as string)]
+      : []
+    for (const res of await Promise.all(updates)) {
+      if (res.error) throw new Error(`Could not move the meal: ${res.error.message}`)
+    }
+  }
+}
+
+/** Writes one planned lunchbox or car dinner over the Meals page rows for that day. */
+async function writeSlotToMeals(supabase: SupabaseClient, ctx: PlannerContext, plan: WeekPlan, date: string, slot: "lunchbox" | "car_dinner") {
+  const day  = plan.days.find((d) => d.date === date)
+  const meal = day?.[slot]
+  if (!day || !meal) return
+  const members = slot === "lunchbox" ? ctx.children.map((c) => c.id) : [ctx.settings.car_dinner_member_id ?? null]
+  const notes   = slot === "lunchbox" ? lunchboxNotes(meal as PlannedLunchbox) : mealNotes(meal)
+  for (const member of members) {
+    let q = supabase.from("meals").select("id").eq("date", date).eq("meal_type", slot)
+    q = member ? q.eq("for_member_id", member) : q.is("for_member_id", null)
+    const { data: existing } = await q.maybeSingle()
+    const base = { title: meal.title, notes, freezer_item_id: meal.freezer_item_id ?? null }
+    const save = (w: Record<string, unknown>) => existing
+      ? supabase.from("meals").update(w).eq("id", (existing as { id: string }).id)
+      : supabase.from("meals").insert({ ...w, date, meal_type: slot, for_member_id: member })
+    let res = await save({ ...base, recipe: meal.recipe ?? null })
+    if (res.error && /recipe/i.test(res.error.message)) res = await save(base)
+    if (res.error) throw new Error(`Could not update the ${slot.replace("_", " ")} on ${date}: ${res.error.message}`)
+  }
+}
+
+/**
+ * Moves the meal in one slot from one day to another. If the other day already
+ * has a meal there, the two swap. A confirmed plan and the Meals page are kept
+ * in step, and lunchboxes / car dinners made from a moved dinner are rewritten
+ * so the leftovers still line up.
+ */
+export async function moveMeal(
+  supabase: SupabaseClient, weekStart: string, slot: SlotKey, from: string, to: string,
+  origin: "planner" | "calendar",
+): Promise<{ row: MealPlanRow | null; changed: string[] }> {
+  const dates = weekDates(weekStart)
+  if (from === to) throw new Error("Pick a different day")
+  if (!dates.includes(from) || !dates.includes(to)) throw new Error("Meals can only be moved within the same week")
+
+  const ctx  = await loadContext(supabase, weekStart)
+  const plan = ctx.existingPlan
+  const confirmed = plan?.status === "confirmed"
+  const syncPlan  = Boolean(plan) && (origin === "planner" || confirmed)
+  const writeRows = origin === "calendar" || confirmed
+
+  if (slot === "lunchbox") {
+    for (const d of [from, to]) {
+      const kind = lunchKindFor(ctx, d)
+      if (kind !== "hot" && kind !== "cold") {
+        throw new Error(`${DAY_NAMES[weekdayIndex(d)]} has ${kind === "school" ? "school lunch" : "no lunchbox"}, so lunchboxes can't move there`)
+      }
+    }
+  }
+
+  if (writeRows) await swapMealRows(supabase, slot, from, to)
+  if (!syncPlan || !plan) return { row: plan, changed: [] }
+
+  const before = plan.plan
+  const dayA = before.days.find((d) => d.date === from)!
+  const dayB = before.days.find((d) => d.date === to)!
+
+  /** `dst` with `src`'s meal (or cleared state) in this slot */
+  const take = (src: PlanDay, dst: PlanDay): PlanDay => {
+    let meal = src[slot]
+    // A lunchbox or car dinner moved on its own no longer sits next to the dinner it came from
+    if (meal && slot !== "dinner") meal = { ...meal, based_on: null }
+    const next: PlanDay = {
+      ...dst,
+      [slot]: slot === "lunchbox" && meal ? { ...meal, kind: lunchKindFor(ctx, dst.date) } : meal,
+    }
+    const skipped = new Set(dst.skipped ?? [])
+    const saved   = { ...(dst.skipped_meals ?? {}) }
+    if (isSkippedSlot(src, slot)) skipped.add(slot); else skipped.delete(slot)
+    if (src.skipped_meals?.[slot]) saved[slot] = src.skipped_meals[slot]; else delete saved[slot]
+    next.skipped = Array.from(skipped)
+    next.skipped_meals = saved
+    return next
+  }
+
+  let updated: WeekPlan = {
+    ...before,
+    days: before.days.map((d) => (d.date === from ? take(dayB, dayA) : d.date === to ? take(dayA, dayB) : d)),
+  }
+
+  const changed: string[] = []
+  if (slot === "dinner") {
+    for (const date of [from, to]) {
+      const hasDinner = Boolean(updated.days.find((d) => d.date === date)?.dinner)
+      const synced = await syncDependents(ctx, updated, date, hasDinner ? "changed" : "skipped", before)
+      updated = synced.plan
+      changed.push(...synced.changed.filter((c) => !changed.includes(c)))
+    }
+  }
+
+  const row = await savePlan(supabase, plan.id, updated)
+
+  // The Meals page shows the confirmed plan: bring the rewritten meals across
+  if (writeRows && changed.length) {
+    const saved = row.plan
+    for (const date of [from, to, addDaysStr(from, 1), addDaysStr(to, 1)]) {
+      if (!dates.includes(date)) continue
+      for (const s of ["lunchbox", "car_dinner"] as const) {
+        const was = before.days.find((d) => d.date === date)?.[s]?.title
+        const now = saved.days.find((d) => d.date === date)?.[s]?.title
+        if (now && was !== now) {
+          await writeSlotToMeals(supabase, ctx, saved, date, s)
+        }
+      }
+    }
+  }
+  return { row, changed }
+}
+
 /**
  * Writes the plan into the Meals page and takes freezer portions. It does not
  * touch the shopping list; that only happens when the family asks.
@@ -1099,19 +1260,7 @@ export async function confirmPlan(
 
   type MealWrite = { date: string; meal_type: string; title: string; notes: string | null; for_member_id: string | null; freezer_item_id: string | null; recipe?: RecipeDetail | null }
   const writes: MealWrite[] = []
-  const noteFor = (m: PlannedMeal) => {
-    const bits: string[] = []
-    if (m.source === "cook_morning") bits.push("Cook in the morning")
-    if (m.source === "freezer") bits.push("From the freezer")
-    if (m.source === "batch") bits.push("From batch cook")
-    if (m.extra_for_lunchbox) bits.push("Make extra for lunchboxes")
-    if (m.extra_for_car_dinner) bits.push("Make an extra portion for the car dinner")
-    if (m.source === "leftovers") bits.push("Leftovers")
-    if (m.source === "variation") bits.push("Twist on dinner")
-    if (m.freeze_portions) bits.push(`Cook double, freeze ${m.freeze_portions}`)
-    if (m.notes) bits.push(m.notes)
-    return bits.length ? bits.join(". ") : null
-  }
+  const noteFor = mealNotes
 
   const deletes: { date: string; meal_type: string }[] = []
   for (const day of plan.days) {
@@ -1126,7 +1275,7 @@ export async function confirmPlan(
     if (day.lunch)  writes.push({ date: day.date, meal_type: "lunch",  title: day.lunch.title,  notes: noteFor(day.lunch),  for_member_id: null, freezer_item_id: day.lunch.freezer_item_id ?? null })
     if (day.lunchbox && day.lunchbox.kind !== "none") {
       const lb = day.lunchbox
-      const notes = lb.kind === "school" ? null : [lb.kind === "hot" ? "Hot, food flask" : "Cold", lb.notes].filter(Boolean).join(". ")
+      const notes = lunchboxNotes(lb)
       for (const cid of childIds) {
         writes.push({ date: day.date, meal_type: "lunchbox", title: lb.title, notes, for_member_id: cid, freezer_item_id: lb.freezer_item_id ?? null })
       }
