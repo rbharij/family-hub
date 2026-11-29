@@ -136,7 +136,7 @@ export function RecipeDialog({
             />
             <Button variant="outline" className="rounded-xl gap-2 h-10" onClick={() => onMoreOptions(hint.trim() || undefined)} disabled={busy || meal.locked}>
               {busy ? <Loader2 className="size-4 animate-spin" /> : <Shuffle className="size-4" />}
-              {busy ? "Thinking…" : "Show 3 new ideas"}
+              {busy ? "Thinking…" : "Show 3 more ideas"}
             </Button>
           </div>
         </section>

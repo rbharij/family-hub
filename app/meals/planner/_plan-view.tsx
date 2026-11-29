@@ -4,7 +4,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { toast } from "sonner"
 import {
   Sparkles, Lock, LockOpen, RefreshCw, Pencil, Check, X, Loader2, Snowflake, Sunrise,
-  ShoppingCart, ChefHat, BookmarkPlus, CircleCheck, Clock, BookOpen, CornerDownRight,
+  ShoppingCart, ChefHat, BookmarkPlus, CircleCheck, Clock, BookOpen, CornerDownRight, Shuffle, ListChecks,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -15,12 +15,13 @@ import { createClient } from "@/lib/supabase"
 import { useRealtimeChannel } from "@/lib/use-realtime"
 import {
   buildShoppingList, shoppingItemLabel, weekdayIndex, addDaysStr, weekBalance, linkDinnerFlags, sourceDinnerDate,
-  PROTEIN_LABELS, MEAT_FREE, SKIPPED_LABELS, isSkipped, type Protein, type PlannerSettings,
+  PROTEIN_LABELS, MEAT_FREE, SKIPPED_LABELS, isSkipped, activeRules, type Protein, type PlannerSettings, type MealRule,
   SLOT_LABELS, SOURCE_LABELS, LUNCH_KIND_LABELS, SCHOOL_LUNCH_TITLE,
   type MealPlanRow, type PlanDay, type PlannedMeal, type SlotKey, type WeekPlan, type FreezerItem, type RecipeDetail,
 } from "@/lib/meal-planner"
 import { DAY_FULL, DAY_LABELS, toDateStr } from "../_utils"
 import { RecipeDialog } from "./_recipe-dialog"
+import { RulesPanel } from "./_rules-panel"
 import { addToGroceries } from "@/lib/shopping"
 import { SLOT_STYLES } from "../_slot-style"
 
@@ -40,7 +41,9 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
   const [showShopping, setShowShopping] = useState(false)
   const [addingShopping, setAddingShopping] = useState(false)
   const [openMeal, setOpenMeal]   = useState<{ date: string; slot: SlotKey } | null>(null)
-  const [settings, setSettings]   = useState<Pick<PlannerSettings, "veg_dinners_per_week" | "max_same_protein"> | null>(null)
+  const [settings, setSettings]   = useState<PlannerSettings | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
+  const [showRules, setShowRules] = useState(false)
 
   const fetchData = useCallback(async () => {
     const [planRes, frzRes, setRes] = await Promise.all([
@@ -62,18 +65,19 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
   const balance  = useMemo(() => plan ? weekBalance(plan, {
     vegTarget: settings?.veg_dinners_per_week,
     maxSame: settings?.max_same_protein,
+    rules: settings?.meal_rules,
     freezerHasItems: freezer.some((f) => f.portions > 0),
   }) : null, [plan, settings, freezer])
 
   // ── Server actions ─────────────────────────────────────────────────────────
 
-  async function generate(keepLocked: boolean) {
+  async function generate(keepLocked: boolean, avoidPrevious = false) {
     setGenerating(true)
     try {
       const res  = await fetch("/api/meal-plan/generate", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ weekStart, keepLocked, instructions: instructions.trim() || undefined }),
+        body: JSON.stringify({ weekStart, keepLocked, avoidPrevious, instructions: instructions.trim() || undefined }),
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error ?? "Something went wrong")
@@ -83,6 +87,40 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
       toast.error(err instanceof Error ? err.message : "Couldn't create the plan")
     } finally {
       setGenerating(false)
+    }
+  }
+
+  /** New options on every unlocked meal; the chosen meals stay put */
+  async function refreshIdeas() {
+    setRefreshing(true)
+    try {
+      const res  = await fetch("/api/meal-plan/refresh-ideas", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ weekStart }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error ?? "Something went wrong")
+      setRow(data.plan)
+      toast.success("New ideas on every unlocked meal. Open a meal to see them.")
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Couldn't refresh the ideas")
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  /** Rules save straight away so they are in place for the next plan or option */
+  async function saveRules(rules: MealRule[]) {
+    if (!settings) return
+    const before = settings
+    setSettings({ ...settings, meal_rules: rules })
+    const { error } = await supabase.from("meal_planner_settings").update({ meal_rules: rules }).eq("id", settings.id)
+    if (error) {
+      setSettings(before)
+      toast.error(/meal_rules/.test(error.message)
+        ? "Apply the meal_rules migration in Supabase first (20261129000000_meal_rules.sql)"
+        : error.message)
     }
   }
 
@@ -289,7 +327,7 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
     return SLOTS.map((s) => day[s]).filter((m): m is PlannedMeal => Boolean(m && m.source === "freezer"))
   }, [plan, tomorrowStr])
 
-  // ── Render ─────────────────────────────────────────────────────────────────────────
+  // ── Render ──────────────────────────────────────────────────────────────────────────
 
   if (loading) {
     return (
@@ -334,7 +372,7 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
 
   return (
     <div className="flex flex-col gap-4">
-      {/* ── Status bar ───────────────────────────────────────────────────────────── */}
+      {/* ── Status bar ───────────────────────────────────────────────────────────────────── */}
       <div className="rounded-[24px] bg-card border border-border p-4 lg:p-5 flex flex-col lg:flex-row lg:items-center gap-4">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
@@ -357,19 +395,50 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
           <Button variant="outline" className="h-11 rounded-xl bg-card gap-2" onClick={() => setShowShopping((s) => !s)}>
             <ShoppingCart className="size-4" /> {shopping.length} item{shopping.length === 1 ? "" : "s"}
           </Button>
-          <Button variant="outline" className="h-11 rounded-xl bg-card gap-2" onClick={() => generate(true)} disabled={generating || confirming}>
+          <Button variant={showRules ? "secondary" : "outline"} className="h-11 rounded-xl bg-card gap-2" onClick={() => setShowRules((s) => !s)}>
+            <ListChecks className="size-4" /> Rules{activeRules(settings?.meal_rules).length > 0 ? ` (${activeRules(settings?.meal_rules).length})` : ""}
+          </Button>
+          <Button
+            variant="outline" className="h-11 rounded-xl bg-card gap-2"
+            onClick={refreshIdeas} disabled={refreshing || generating || confirming}
+            title="New options on every unlocked meal. Your chosen meals stay as they are."
+          >
+            {refreshing ? <Loader2 className="size-4 animate-spin" /> : <Shuffle className="size-4" />}
+            {refreshing ? "Finding ideas…" : "Refresh ideas"}
+          </Button>
+          <Button
+            variant="outline" className="h-11 rounded-xl bg-card gap-2"
+            onClick={() => generate(true, true)} disabled={generating || confirming || refreshing}
+            title="Plan every unlocked meal again with different dishes."
+          >
             {generating ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
             {generating ? "Replanning…" : "Replan unlocked"}
           </Button>
-          <Button className="h-11 rounded-xl gap-2 px-5" onClick={confirm} disabled={confirming || generating}>
+          <Button className="h-11 rounded-xl gap-2 px-5" onClick={confirm} disabled={confirming || generating || refreshing}>
             {confirming ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
             {confirmed ? "Confirm again" : "Confirm plan"}
           </Button>
         </div>
       </div>
 
-      {/* ── Week balance ─────────────────────────────────────────────── */}
-      {balance && balance.counts.length > 0 && (
+      {/* ── House rules ────────────────────────────────────────────── */}
+      {showRules && (
+        <div className="rounded-[24px] bg-card border border-border p-5">
+          <p className="text-[13px] font-semibold uppercase tracking-[0.08em] text-muted-foreground mb-1">House rules</p>
+          <p className="text-[13.5px] text-muted-foreground mb-3">
+            The planner follows these for every plan and every new idea. Switch one off to pause it.
+          </p>
+          <RulesPanel
+            rules={settings?.meal_rules ?? []}
+            onChange={saveRules}
+            onApply={() => generate(true, true)}
+            applying={generating}
+          />
+        </div>
+      )}
+
+      {/* ── Week balance ───────────────────────────────────────────── */}
+      {balance && (balance.counts.length > 0 || balance.warnings.length > 0) && (
         <div className="rounded-[20px] bg-card border border-border px-4 py-3 flex flex-col gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-[12px] font-semibold uppercase tracking-[0.08em] text-muted-foreground mr-1">Dinners this week</span>
@@ -450,7 +519,7 @@ export function PlanView({ weekStart, onOpenSetup }: { weekStart: string; onOpen
         </div>
       )}
 
-      {/* ── Days ─────────────────────────────────────────────────────────────────── */}
+      {/* ── Days ───────────────────────────────────────────────────────────────────────── */}
       {/* Wide screens: rows by meal type so every day lines up */}
       <div className="hidden xl:block">
         <PlanGrid
@@ -969,7 +1038,7 @@ export function ProteinChip({ protein, count, small = false, onPrimary = false }
       small ? (onPrimary ? "bg-white/15" : "bg-black/5 dark:bg-white/10") : "bg-secondary text-secondary-foreground",
       !small && meatFree && "bg-green-100 text-green-900 dark:bg-green-900/40 dark:text-green-100",
     )}>
-      <span className={cn("size-2 rounded-full", PROTEIN_DOT[protein])} />
+      <span className="size-2 rounded-full" />
       {PROTEIN_LABELS[protein]}
       {count !== undefined && <span className="tabular-nums opacity-70">×{count}</span>}
     </span>
